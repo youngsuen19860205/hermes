@@ -10,6 +10,7 @@ import time
 import types
 import unittest.mock
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -435,6 +436,110 @@ def test_stale_claim_reclaimed(kanban_home, monkeypatch):
         assert killed == [signal.SIGTERM]
 
 
+def test_release_stale_claims_rechecks_heartbeat_before_kill(
+    kanban_home, monkeypatch,
+):
+    """A heartbeat racing after stale-claim selection prevents termination."""
+    import hermes_cli.kanban_db as _kb
+
+    class HeartbeatBeforeClaimUpdateConn:
+        def __init__(self, inner, task_id):
+            self.inner = inner
+            self.task_id = task_id
+            self.injected = False
+
+        def execute(self, sql, params=()):
+            if (
+                not self.injected
+                and "UPDATE tasks SET status = 'ready'" in sql
+                and "claim_expires" in sql
+                and "last_heartbeat_at" in sql
+            ):
+                self.injected = True
+                self.inner.execute(
+                    "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
+                    (int(time.time()), self.task_id),
+                )
+            return self.inner.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    with kb.connect() as real_conn:
+        t = kb.create_task(real_conn, title="claim-race-heartbeat", assignee="a")
+        host = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(real_conn, t, claimer=f"{host}:worker")
+        kb._set_worker_pid(real_conn, t, 12345)
+        old = int(time.time()) - 3600
+        with kb.write_txn(real_conn):
+            real_conn.execute(
+                "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? "
+                "WHERE id = ?",
+                (old, old, t),
+            )
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        killed = []
+        reclaimed = kb.release_stale_claims(
+            cast(sqlite3.Connection, HeartbeatBeforeClaimUpdateConn(real_conn, t)),
+            signal_fn=lambda p, s: killed.append((p, s)),
+        )
+
+        assert reclaimed == 0
+        assert killed == []
+        task = kb.get_task(real_conn, t)
+        assert task is not None
+        assert task.status == "running"
+        assert task.last_heartbeat_at is not None
+
+
+def test_release_stale_claims_does_not_commit_ready_state_before_kill(kanban_home, monkeypatch):
+    """TTL reclaim must not expose a ready task before the stale run is closed."""
+    import hermes_cli.kanban_db as _kb
+
+    state = {"signal_seen": False}
+
+    class AssertSignalBeforeCommitConn:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def execute(self, sql, params=()):
+            if sql == "COMMIT":
+                assert state["signal_seen"], (
+                    "release_stale_claims committed status='ready' before "
+                    "terminating/closing the stale run"
+                )
+            return self.inner.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    with kb.connect() as real_conn:
+        t = kb.create_task(real_conn, title="ttl-commit-order", assignee="worker")
+        kb.claim_task(real_conn, t)
+        kb._set_worker_pid(real_conn, t, os.getpid())
+
+        now = int(time.time())
+        old = now - (_kb.DEFAULT_STALE_HEARTBEAT_GAP_SECONDS + 60)
+        with kb.write_txn(real_conn):
+            real_conn.execute(
+                "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? "
+                "WHERE id = ?",
+                (now - 1, old, t),
+            )
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        reclaimed = kb.release_stale_claims(
+            cast(sqlite3.Connection, AssertSignalBeforeCommitConn(real_conn)),
+            signal_fn=lambda p, s: state.__setitem__("signal_seen", True),
+        )
+
+        assert reclaimed == 1
+        task = kb.get_task(real_conn, t)
+        assert task is not None
+        assert task.status == "ready"
+
+
 def test_stale_claim_with_live_pid_extends_instead_of_reclaiming(
     kanban_home, monkeypatch,
 ):
@@ -476,6 +581,69 @@ def test_stale_claim_with_live_pid_extends_instead_of_reclaiming(
         ]
         assert "claim_extended" in kinds
         assert "reclaimed" not in kinds
+
+
+def test_stale_claim_with_live_pid_and_old_heartbeat_defers_to_stale_detector(
+    kanban_home, monkeypatch,
+):
+    """TTL expiry alone must not kill a live worker with an old heartbeat.
+
+    The dispatcher-level stale detector owns live-worker termination because
+    it also checks the configured task-age floor. ``release_stale_claims``
+    should only extend the live claim; once the task is old enough,
+    ``detect_stale_running`` can reclaim it with the same heartbeat snapshot.
+    """
+    import signal
+    import hermes_cli.kanban_db as _kb
+
+    now = int(time.time())
+    started_at = now - 7200
+    old_heartbeat = now - (_kb.DEFAULT_STALE_HEARTBEAT_GAP_SECONDS + 60)
+    old_expires = now - 60
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="old-heartbeat-live", assignee="a")
+        host = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, t, claimer=f"{host}:worker")
+        kb._set_worker_pid(conn, t, 12345)
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET started_at = ?, claim_expires = ?, "
+                "last_heartbeat_at = ? WHERE id = ?",
+                (started_at, old_expires, old_heartbeat, t),
+            )
+            conn.execute(
+                "UPDATE task_runs SET started_at = ?, claim_expires = ? "
+                "WHERE task_id = ?",
+                (started_at, old_expires, t),
+            )
+
+        killed: list[tuple[int, int]] = []
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: not killed)
+        reclaimed = kb.release_stale_claims(
+            conn, signal_fn=lambda p, sig: killed.append((p, sig)),
+        )
+
+        assert reclaimed == 0
+        assert killed == []
+        task = kb.get_task(conn, t)
+        assert task is not None
+        assert task.status == "running"
+        assert task.claim_expires is not None
+        assert task.claim_expires > old_expires
+
+        stale = kb.detect_stale_running(
+            conn,
+            stale_timeout_seconds=3600,
+            stale_heartbeat_gap_seconds=_kb.DEFAULT_STALE_HEARTBEAT_GAP_SECONDS,
+            signal_fn=lambda p, sig: killed.append((p, sig)),
+        )
+
+        assert stale == [t]
+        assert killed == [(12345, signal.SIGTERM)]
+        task = kb.get_task(conn, t)
+        assert task is not None
+        assert task.status == "ready"
 
 
 def test_stale_claim_with_live_pid_uses_env_ttl_override(
@@ -3510,6 +3678,141 @@ def test_detect_stale_returns_task_with_stale_heartbeat(kanban_home, monkeypatch
             "Task with heartbeat >1h old and started >4h ago should be stale"
         )
         assert kb.get_task(conn, t).status == "ready"
+
+
+def test_detect_stale_custom_heartbeat_gap_allows_faster_reclaim(kanban_home, monkeypatch):
+    """Operators can lower the heartbeat gap to recover wedged workers sooner."""
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="custom-gap", assignee="worker")
+        kb.claim_task(conn, t)
+        kb._set_worker_pid(conn, t, os.getpid())
+
+        now = int(time.time())
+        started_45m_ago = now - (45 * 60)
+        heartbeat_20m_ago = now - (20 * 60)
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET started_at = ?, last_heartbeat_at = ? "
+                "WHERE id = ?",
+                (started_45m_ago, heartbeat_20m_ago, t),
+            )
+            conn.execute(
+                "UPDATE task_runs SET started_at = ? "
+                "WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
+                (started_45m_ago, t),
+            )
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        stale = kb.detect_stale_running(
+            conn,
+            stale_timeout_seconds=30 * 60,
+            stale_heartbeat_gap_seconds=15 * 60,
+            signal_fn=lambda p, s: None,
+        )
+        assert t in stale
+        assert kb.get_task(conn, t).status == "ready"
+        payload = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'stale'",
+            (t,),
+        ).fetchone()["payload"]
+        assert '"heartbeat_gap_seconds": 900' in payload
+
+
+def test_detect_stale_custom_heartbeat_gap_skips_recent_heartbeat(kanban_home, monkeypatch):
+    """A lowered heartbeat gap still protects workers with recent heartbeats."""
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="custom-gap-alive", assignee="worker")
+        kb.claim_task(conn, t)
+        kb._set_worker_pid(conn, t, os.getpid())
+
+        now = int(time.time())
+        started_45m_ago = now - (45 * 60)
+        heartbeat_5m_ago = now - (5 * 60)
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET started_at = ?, last_heartbeat_at = ? "
+                "WHERE id = ?",
+                (started_45m_ago, heartbeat_5m_ago, t),
+            )
+            conn.execute(
+                "UPDATE task_runs SET started_at = ? "
+                "WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
+                (started_45m_ago, t),
+            )
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: True)
+        stale = kb.detect_stale_running(
+            conn,
+            stale_timeout_seconds=30 * 60,
+            stale_heartbeat_gap_seconds=15 * 60,
+            signal_fn=lambda p, s: None,
+        )
+        assert stale == []
+        assert kb.get_task(conn, t).status == "running"
+
+
+def test_detect_stale_rechecks_heartbeat_before_kill(kanban_home, monkeypatch):
+    """A heartbeat racing after candidate selection prevents stale reclaim."""
+    import hermes_cli.kanban_db as _kb
+
+    class HeartbeatBeforeStaleUpdateConn:
+        def __init__(self, inner, task_id):
+            self.inner = inner
+            self.task_id = task_id
+            self.injected = False
+
+        def execute(self, sql, params=()):
+            if (
+                not self.injected
+                and "UPDATE tasks SET status = 'ready'" in sql
+                and "last_heartbeat_at" in sql
+            ):
+                self.injected = True
+                self.inner.execute(
+                    "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
+                    (int(time.time()), self.task_id),
+                )
+            return self.inner.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    with kb.connect() as real_conn:
+        t = kb.create_task(real_conn, title="race-heartbeat", assignee="worker")
+        kb.claim_task(real_conn, t)
+        kb._set_worker_pid(real_conn, t, os.getpid())
+
+        now = int(time.time())
+        old = now - (5 * 3600)
+        with kb.write_txn(real_conn):
+            real_conn.execute(
+                "UPDATE tasks SET started_at = ?, last_heartbeat_at = ? "
+                "WHERE id = ?",
+                (old, old, t),
+            )
+            real_conn.execute(
+                "UPDATE task_runs SET started_at = ? "
+                "WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
+                (old, t),
+            )
+
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        killed = []
+        stale = kb.detect_stale_running(
+            HeartbeatBeforeStaleUpdateConn(real_conn, t),
+            stale_timeout_seconds=14400,
+            stale_heartbeat_gap_seconds=3600,
+            signal_fn=lambda p, s: killed.append((p, s)),
+        )
+        assert stale == []
+        assert killed == []
+        task = kb.get_task(real_conn, t)
+        assert task.status == "running"
+        assert task.last_heartbeat_at is not None
 
 
 def test_detect_stale_skips_task_with_recent_heartbeat(kanban_home, monkeypatch):
