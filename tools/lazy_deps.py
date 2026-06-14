@@ -127,7 +127,15 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
     # back to google's `Brotli` package (1-arg API), and any .txt/.md/.doc
     # uploaded to the Discord gateway fails to decode at att.read() with
     # "Can not decode content-encoding: br" — see #12511 / #15744.
-    "platform.discord": ("discord.py[voice]==2.7.1", "brotlicffi==1.2.0.1"),
+    "platform.discord": (
+        "discord.py[voice]==2.7.1",
+        "brotlicffi==1.2.0.1",
+        # discord.py pulls aiohttp transitively (>=3.7.4,<4) as its HTTP
+        # backbone. Pin the patched floor here too so the lazy Discord path
+        # can't keep an already-installed vulnerable aiohttp satisfying that
+        # range — mirrors the messaging extra and platform.slack.
+        "aiohttp==3.14.0",  # CVE-2026-34513/34518/34519/34520/34525 + 34993(RCE)/47265
+    ),
     "platform.slack": (
         "slack-bolt==1.27.0",
         "slack-sdk==3.40.1",
