@@ -6,6 +6,8 @@ import { PANE_TOGGLE_REVEAL_EVENT } from '@/components/pane-shell'
 import { matchesQuery } from '@/hooks/use-media-query'
 import { PROFILE_SLOT_COUNT, SESSION_SLOT_COUNT } from '@/lib/keybinds/actions'
 import { comboAllowedInInput, comboFromEvent, isEditableTarget } from '@/lib/keybinds/combo'
+import { type ReasoningStepDirection, setSessionReasoningEffort, stepReasoningEffort } from '@/lib/model-reasoning'
+import type { GatewayRequester } from '@/lib/yolo-session'
 import { toggleCommandPalette } from '@/store/command-palette'
 import { $capture, $comboIndex, endCapture, setBinding, toggleKeybindPanel } from '@/store/keybinds'
 import {
@@ -17,6 +19,7 @@ import {
   togglePanesFlipped,
   toggleSidebarOpen
 } from '@/store/layout'
+import { notifyError } from '@/store/notifications'
 import {
   $newChatProfile,
   cycleProfile,
@@ -25,7 +28,12 @@ import {
   switchToDefaultProfile,
   toggleShowAllProfiles
 } from '@/store/profile'
-import { setModelPickerOpen } from '@/store/session'
+import {
+  $activeSessionId,
+  $currentReasoningEffort,
+  setCurrentReasoningEffort,
+  setModelPickerOpen
+} from '@/store/session'
 import {
   $switcherOpen,
   closeSwitcher,
@@ -53,6 +61,8 @@ import {
 } from '../routes'
 
 export interface KeybindRuntimeDeps {
+  /** Gateway RPC requester for session-scoped model controls. */
+  requestGateway: GatewayRequester
   /** Open/close the command center overlay (sessions / system / usage). */
   toggleCommandCenter: () => void
   /** Drop to a fresh new-session draft. */
@@ -108,11 +118,29 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     setTerminalTakeover(false)
   }
 
+  const stepReasoning = (direction: ReasoningStepDirection) => {
+    const rollback = $currentReasoningEffort.get()
+    const next = stepReasoningEffort(rollback, direction)
+
+    if (next === rollback.trim().toLowerCase()) {
+      return
+    }
+
+    setCurrentReasoningEffort(next)
+
+    void setSessionReasoningEffort(deps.requestGateway, $activeSessionId.get() ?? '', next).catch(error => {
+      setCurrentReasoningEffort(rollback)
+      notifyError(error, 'Could not update reasoning level')
+    })
+  }
+
   handlersRef.current = {
     'keybinds.openPanel': toggleKeybindPanel,
 
     'composer.focus': () => requestComposerFocus('main'),
     'composer.modelPicker': () => setModelPickerOpen(true),
+    'composer.reasoningUp': () => stepReasoning(1),
+    'composer.reasoningDown': () => stepReasoning(-1),
 
     'nav.commandPalette': toggleCommandPalette,
     'nav.commandCenter': deps.toggleCommandCenter,
