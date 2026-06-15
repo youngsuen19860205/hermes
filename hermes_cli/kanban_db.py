@@ -3284,7 +3284,8 @@ def release_stale_claims(
             continue
 
         termination = _terminate_reclaimed_worker(
-            row["worker_pid"], row["claim_lock"], signal_fn=signal_fn,
+            row["worker_pid"], row["claim_lock"],
+            task_id=row["id"], signal_fn=signal_fn,
         )
         with write_txn(conn):
             cur = conn.execute(
@@ -3356,7 +3357,7 @@ def reclaim_task(
         return False
     prev_lock = row["claim_lock"]
     termination = _terminate_reclaimed_worker(
-        row["worker_pid"], prev_lock, signal_fn=signal_fn,
+        row["worker_pid"], prev_lock, task_id=task_id, signal_fn=signal_fn,
     )
     with write_txn(conn):
         cur = conn.execute(
@@ -5080,10 +5081,66 @@ def _pid_alive(pid: Optional[int]) -> bool:
     return True
 
 
+def _process_group_alive(pgid: Optional[int]) -> bool:
+    """Return True when a POSIX process group still has live members."""
+    if _IS_WINDOWS or not pgid or pgid <= 0 or not hasattr(os, "kill"):
+        return False
+    try:
+        os.kill(-int(pgid), 0)  # windows-footgun: ok — POSIX group probe
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # The group exists but belongs to another uid. We should not normally
+        # hit this for host-local worker children, but treat it as alive so the
+        # caller does not report a false-positive clean termination.
+        return True
+    except OSError:
+        return False
+    except Exception:
+        # Test harnesses and hardened runtimes may wrap os.kill with guards
+        # that raise non-OSError exceptions for out-of-scope PIDs. Treat that
+        # as "not safely known alive" and fall back to the bare-pid path.
+        return False
+    return True
+
+
+def _pid_command_matches_worker(pid: Optional[int], task_id: Optional[str]) -> bool:
+    """Return True when ``pid`` still looks like the worker for ``task_id``.
+
+    ``worker_pid`` is a stale integer once the OS reuses it. Before widening a
+    reclaim from a bare PID signal to a whole POSIX process group, verify the
+    live process command still contains the exact dispatcher prompt. If the
+    check is unavailable or ambiguous, stay on the safer bare-PID path.
+    """
+    if _IS_WINDOWS or not pid or pid <= 0 or not task_id:
+        return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(int(pid))],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, TimeoutError, ValueError):
+        return False
+    if proc.returncode != 0:
+        return False
+    command = proc.stdout or ""
+    task_pattern = re.compile(
+        r"\bwork\s+kanban\s+task\s+"
+        + re.escape(str(task_id))
+        + r"(?![A-Za-z0-9_])"
+    )
+    return "hermes" in command and bool(task_pattern.search(command))
+
+
 def _terminate_reclaimed_worker(
     pid: Optional[int],
     claim_lock: Optional[str],
     *,
+    task_id: Optional[str] = None,
     signal_fn=None,
 ) -> dict[str, Any]:
     """Best-effort host-local worker termination for reclaim paths."""
@@ -5110,31 +5167,75 @@ def _terminate_reclaimed_worker(
     if kill is None:
         return info
 
+    target = int(pid)
+    if not _IS_WINDOWS:
+        current_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
+        worker_cmd_matches = _pid_command_matches_worker(pid, task_id)
+        try:
+            pgid = os.getpgid(int(pid))
+        except OSError:
+            pgid = None
+        if (
+            pgid and pgid > 0 and pgid == int(pid)
+            and pgid != current_pgrp and worker_cmd_matches
+        ):
+            # Worker subprocesses are launched with start_new_session=True, so
+            # the expected safe shape is pid == process-group id. Only signal
+            # the group in that shape after the live command still matches the
+            # exact task. If the PID was recycled into a foreign process group,
+            # fall back to the bare PID rather than risking that whole group.
+            target = -int(pgid)
+            info["process_group"] = int(pgid)
+            info["signaled_process_group"] = True
+        elif pgid and pgid > 0 and pgid == int(pid) and pgid != current_pgrp:
+            info["process_group_skipped"] = int(pgid)
+            info["process_group_skipped_reason"] = "pid_command_mismatch"
+        elif pgid is None and int(pid) != current_pgrp and _process_group_alive(int(pid)):
+            # A still-live process group whose leader is already gone cannot be
+            # tied back to the original Hermes worker by command-line identity;
+            # the numeric PID/PGID may have been reused. Do not risk signaling
+            # an unrelated orphaned group.
+            info["process_group_skipped"] = int(pid)
+            info["process_group_skipped_reason"] = "leader_missing_identity_unverifiable"
+
     info["termination_attempted"] = True
     try:
-        kill(int(pid), signal.SIGTERM)
+        kill(target, signal.SIGTERM)
     except (ProcessLookupError, OSError):
         return info
 
+    group_pgid = info.get("process_group") if info.get("signaled_process_group") else None
     for _ in range(10):
-        if not _pid_alive(pid):
+        pid_dead = not _pid_alive(pid)
+        group_dead = (
+            not _process_group_alive(int(group_pgid))
+            if group_pgid is not None else True
+        )
+        if pid_dead and group_dead:
             info["terminated"] = True
             return info
         time.sleep(0.5)
 
-    if _pid_alive(pid):
+    if _pid_alive(pid) or (
+        group_pgid is not None and _process_group_alive(int(group_pgid))
+    ):
         try:
             # signal.SIGKILL doesn't exist on Windows; fall back to SIGTERM
             # (which maps to TerminateProcess via the stdlib shim).
             _sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-            kill(int(pid), _sigkill)
+            kill(target, _sigkill)
             info["sigkill"] = True
         except (ProcessLookupError, OSError):
             return info
 
-    info["terminated"] = not _pid_alive(pid)
+    info["terminated"] = (
+        not _pid_alive(pid)
+        and (
+            not _process_group_alive(int(group_pgid))
+            if group_pgid is not None else True
+        )
+    )
     return info
-
 
 def heartbeat_worker(
     conn: sqlite3.Connection,
@@ -5204,7 +5305,6 @@ def enforce_max_runtime(
     (same reasoning as ``detect_crashed_workers``). ``signal_fn`` is a
     test hook; defaults to ``os.kill`` on POSIX.
     """
-    import signal
     timed_out: list[str] = []
     now = int(time.time())
     host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
@@ -5232,31 +5332,10 @@ def enforce_max_runtime(
 
         pid = int(row["worker_pid"])
         tid = row["id"]
-        # SIGTERM then SIGKILL. Keep it simple: 5 s grace. Workers that
-        # want a cleaner shutdown can install their own SIGTERM handler
-        # before the grace expires.
-        killed = False
-        kill = signal_fn if signal_fn is not None else (
-            os.kill if hasattr(os, "kill") else None
+        termination = _terminate_reclaimed_worker(
+            pid, row["claim_lock"], task_id=tid, signal_fn=signal_fn,
         )
-        if kill is not None:
-            try:
-                kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            # Short polling wait — no time.sleep on the write txn.
-            for _ in range(10):
-                if not _pid_alive(pid):
-                    break
-                time.sleep(0.5)
-            if _pid_alive(pid):
-                try:
-                    # signal.SIGKILL doesn't exist on Windows.
-                    _sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-                    kill(pid, _sigkill)
-                    killed = True
-                except (ProcessLookupError, OSError):
-                    pass
+        killed = bool(termination.get("sigkill"))
 
         with write_txn(conn):
             cur = conn.execute(
@@ -5273,6 +5352,7 @@ def enforce_max_runtime(
                     "limit_seconds": int(row["max_runtime_seconds"]),
                     "sigkill": killed,
                 }
+                payload.update(termination)
                 run_id = _end_run(
                     conn, tid,
                     outcome="timed_out", status="timed_out",
@@ -5371,7 +5451,7 @@ def detect_stale_running(
 
         # Terminate the worker if it's still host-local.
         termination = _terminate_reclaimed_worker(
-            pid, lock, signal_fn=signal_fn,
+            pid, lock, task_id=tid, signal_fn=signal_fn,
         )
 
         with write_txn(conn):
